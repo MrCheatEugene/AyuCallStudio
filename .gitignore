@@ -1,0 +1,5 @@
+/vs/
+/vs-smoke/
+/sdk/
+/HostIncludes.cmake
+/src/HostQt.h
