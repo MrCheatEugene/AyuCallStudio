@@ -1,36 +1,23 @@
 #include "Plugin.h"
-#include "HostBuild.h"
 
 #include <Windows.h>
 #include <commdlg.h>
+#undef small
+#include "stdafx.h"
+#include "AyuPlugin.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
-#include <functional>
 #include <mutex>
 #include <string>
+#include <type_traits>
 
 namespace {
 
-struct MemData {
-	uintptr_t application;
-	uintptr_t user;
-	uintptr_t session;
-	void (*dispatch)(const std::function<void()> &);
-};
+using AudioDevice = Webrtc::details::AudioDeviceOpenAL;
 
-struct PluginInfo {
-	wchar_t name[128];
-	wchar_t description[255];
-	wchar_t file[128];
-	MemData data;
-};
-
-static_assert(sizeof(PluginInfo) == 1056);
-static_assert(offsetof(PluginInfo, data) == 1024);
-
-auto Info = PluginInfo{
+auto Plugin = AyuPlugin{
 	L"Студия звонков",
 	L"Саундпад WAV и эффекты микрофона. Открывается из настроек плагинов.",
 	L"AyuCallStudio.dll",
@@ -49,16 +36,7 @@ auto Slot = -1;
 auto Position = size_t(0);
 auto LastInput = ULONGLONG(0);
 auto LastDevice = static_cast<void*>(nullptr);
-auto Enabled = std::atomic(false);
-using ArrayData = char *(*)(void*);
-auto MutableData = static_cast<ArrayData>(nullptr);
-
-template <typename T>
-T ReadField(const void *object, size_t offset) {
-	auto result = T();
-	std::memcpy(&result, static_cast<const std::byte*>(object) + offset, sizeof(T));
-	return result;
-}
+auto Initialized = std::atomic(false);
 
 void SaveNumber(const wchar_t *key, int value) {
 	if (!Ini.empty()) {
@@ -72,37 +50,7 @@ std::wstring SlotKey(int slot) {
 }
 
 void Notice(const wchar_t *message) {
-	MessageBoxW(GetActiveWindow(), message, Info.name, MB_OK | MB_ICONINFORMATION);
-}
-
-bool BindAudio() {
-	const auto base = reinterpret_cast<const std::byte*>(GetModuleHandleW(nullptr));
-	const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-	const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-	if (nt->FileHeader.TimeDateStamp != HostBuild::Timestamp
-		|| nt->OptionalHeader.SizeOfImage != HostBuild::ImageSize) {
-		return false;
-	}
-	const auto recorder = GetProcAddress(GetModuleHandleW(nullptr),
-		"?processRecordedPart@AudioDeviceOpenAL@details@Webrtc@@QEAA_N_N@Z");
-	if (reinterpret_cast<const std::byte*>(recorder) != base + HostBuild::RecorderRva) {
-		return false;
-	}
-	constexpr auto layout = std::array<unsigned char, 28>{
-		0x48, 0x63, 0x86, 0xF0, 0x01, 0x00, 0x00,
-		0x48, 0x8B, 0x8E, 0x80, 0x01, 0x00, 0x00,
-		0x48, 0x69, 0xD8, 0xC0, 0x03, 0x00, 0x00,
-		0x48, 0x8D, 0xB9, 0xA0, 0x00, 0x00, 0x00,
-	};
-	constexpr auto data = std::array<unsigned char, 12>{
-		0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x09,
-	};
-	if (std::memcmp(base + HostBuild::RecorderRva + 0xC1, layout.data(), layout.size())
-		|| std::memcmp(base + HostBuild::ArrayDataRva, data.data(), data.size())) {
-		return false;
-	}
-	MutableData = reinterpret_cast<ArrayData>(const_cast<std::byte*>(base) + HostBuild::ArrayDataRva);
-	return true;
+	MessageBoxW(GetActiveWindow(), message, Plugin.name, MB_OK | MB_ICONINFORMATION);
 }
 
 }
@@ -110,7 +58,7 @@ bool BindAudio() {
 namespace Studio {
 
 bool Ready() {
-	return Enabled.load(std::memory_order_acquire);
+	return Initialized.load(std::memory_order_acquire);
 }
 
 int VoiceIndex() {
@@ -212,11 +160,11 @@ void Stop() {
 
 }
 
-extern "C" __declspec(dllexport) PluginInfo *pluginInfo() {
-	return &Info;
+EXTERN_DLL_EXPORT AyuPlugin *pluginInfo() {
+	return &Plugin;
 }
 
-extern "C" __declspec(dllexport) void internalSetup() noexcept {
+EXTERN_DLL_EXPORT void internalSetup() noexcept {
 	try {
 		auto path = std::array<wchar_t, 32768>();
 		const auto length = GetModuleFileNameW(Module, path.data(), DWORD(path.size()));
@@ -230,23 +178,20 @@ extern "C" __declspec(dllexport) void internalSetup() noexcept {
 				Paths[slot] = path.data();
 			}
 		}
-		Enabled.store(BindAudio(), std::memory_order_release);
+		Initialized.store(true, std::memory_order_release);
 	} catch (...) {
 	}
 }
 
-extern "C" __declspec(dllexport) void proxyAudioFrame(void *data, void *device) noexcept {
-	if (!Studio::Ready() || !data || !device
-		|| ReadField<void*>(device, HostBuild::RecorderOffset) != data) {
+namespace {
+
+template <typename Device>
+void ProcessFrame(typename Device::Data &data, Device &device) {
+	if (device.pluginRecordingSampleRate() != Studio::Rate) {
 		return;
 	}
-	const auto channels = ReadField<int>(device, HostBuild::ChannelsOffset);
+	const auto channels = device.pluginRecordingChannels();
 	if (channels != 1 && channels != 2) {
-		return;
-	}
-	const auto array = static_cast<std::byte*>(data) + HostBuild::BufferOffset;
-	const auto size = ReadField<ptrdiff_t>(array, 16);
-	if (size < Studio::Block * channels * int(sizeof(int16_t)) || size > 65536) {
 		return;
 	}
 	const auto lock = std::unique_lock(Mutex, std::try_to_lock);
@@ -254,25 +199,30 @@ extern "C" __declspec(dllexport) void proxyAudioFrame(void *data, void *device) 
 		return;
 	}
 	const auto now = GetTickCount64();
-	if (LastDevice && LastDevice != device && now - LastInput <= 500) {
+	if (LastDevice && LastDevice != &device && now - LastInput <= 500) {
 		return;
 	}
-	if (LastDevice != device || now - LastInput > 500) {
+	if (LastDevice != &device || now - LastInput > 500) {
 		Slot = -1;
 		Effect.Reset();
 	}
-	LastDevice = device;
+	LastDevice = &device;
 	LastInput = now;
 	const auto mode = Studio::Voice(Studio::VoiceIndex());
 	if (mode == Studio::Voice::Off && Slot < 0) {
 		Effect.Reset();
 		return;
 	}
-	const auto pcm = reinterpret_cast<int16_t*>(MutableData(array));
-	if (!pcm) {
-		return;
+	const auto bytes = Studio::Block * channels * int(sizeof(int16_t));
+	std::array<int16_t, Studio::Block * 2> pcm;
+	{
+		const auto input = device.pluginRecordedPcm(data);
+		if (input.size() != bytes) {
+			return;
+		}
+		std::memcpy(pcm.data(), input.constData(), bytes);
 	}
-	Effect.Process(pcm, Studio::Block, channels, mode);
+	Effect.Process(pcm.data(), Studio::Block, channels, mode);
 	if (Slot >= 0) {
 		const auto &clip = Clips[Slot];
 		const auto frames = std::min(size_t(Studio::Block), clip.size() - Position);
@@ -289,7 +239,24 @@ extern "C" __declspec(dllexport) void proxyAudioFrame(void *data, void *device) 
 			Slot = -1;
 		}
 	}
+	const auto output = QByteArray::fromRawData(reinterpret_cast<const char*>(pcm.data()), bytes);
+	if (!device.pluginReplaceRecordedPcm(data, output)) {
+		Slot = -1;
+		Effect.Reset();
+	}
 }
+
+}
+
+EXTERN_DLL_EXPORT void proxyAudioFrame(
+		AudioDevice::Data *data,
+		AudioDevice *device) noexcept {
+	if (Studio::Ready() && data && device) {
+		ProcessFrame(*data, *device);
+	}
+}
+
+static_assert(std::is_convertible_v<decltype(&proxyAudioFrame), PluginAudioHandler>);
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID) {
 	if (reason == DLL_PROCESS_ATTACH) {
@@ -313,30 +280,51 @@ bool StudioAudioSmoke() {
 		return false;
 	}
 
-	struct Array {
-		const void *allocation;
-		int16_t *samples;
-		ptrdiff_t size;
+	struct TestDevice {
+		using Data = std::array<int16_t, Studio::Block * 2>;
+		int rate = Studio::Rate;
+		int channels = 2;
+		int writes = 0;
+		bool truncated = false;
+
+		int pluginRecordingSampleRate() const { return rate; }
+		int pluginRecordingChannels() const { return channels; }
+		QByteArray pluginRecordedPcm(const Data &data) const {
+			return QByteArray::fromRawData(reinterpret_cast<const char*>(data.data()),
+				Studio::Block * channels * int(sizeof(int16_t)) - int(truncated));
+		}
+		bool pluginReplaceRecordedPcm(Data &data, const QByteArray &pcm) {
+			if (pcm.size() != Studio::Block * channels * int(sizeof(int16_t))) {
+				return false;
+			}
+			++writes;
+			std::memcpy(data.data(), pcm.constData(), pcm.size());
+			return true;
+		}
 	};
-	auto allocation = std::array<uint64_t, 2>{ 1, 960 };
-	auto pcm = std::array<int16_t, Studio::Block * 2>();
-	alignas(8) auto buffer = std::array<std::byte, 0xB0>();
-	auto device = std::array<std::byte, 0x200>();
-	const auto array = Array{ allocation.data(), pcm.data(), sizeof(pcm) };
-	const auto pointer = static_cast<void*>(buffer.data());
-	const auto channels = 2;
-	std::memcpy(device.data() + HostBuild::RecorderOffset, &pointer, sizeof(pointer));
-	std::memcpy(device.data() + HostBuild::ChannelsOffset, &channels, sizeof(channels));
-	std::memcpy(buffer.data() + HostBuild::BufferOffset, &array, sizeof(array));
-	const auto tick = [&] { proxyAudioFrame(buffer.data(), device.data()); };
+	auto device = TestDevice();
+	auto pcm = TestDevice::Data();
+	const auto tick = [&] { ProcessFrame(pcm, device); };
 
 	Mode = 0;
 	pcm.fill(1200);
 	tick();
-	if (pcm.front() != 1200 || pcm.back() != 1200) {
+	if (device.writes || pcm.front() != 1200 || pcm.back() != 1200) {
 		return false;
 	}
 	Mode = int(Studio::Voice::Robot);
+	device.rate = 44100;
+	tick();
+	device.rate = Studio::Rate;
+	device.channels = 3;
+	tick();
+	device.channels = 2;
+	device.truncated = true;
+	tick();
+	device.truncated = false;
+	if (device.writes) {
+		return false;
+	}
 	tick();
 	if (pcm.front() != 1200 || pcm.back() == 1200 || pcm[900] != pcm[901]) {
 		return false;
@@ -370,8 +358,16 @@ bool StudioAudioSmoke() {
 	Studio::Stop();
 	pcm.fill(700);
 	tick();
+	if (pcm.front() != 700 || pcm.back() != 700) {
+		return false;
+	}
+	device.channels = 1;
+	Studio::Play(0);
+	tick();
 	LastDevice = nullptr;
 	LastInput = 0;
-	return pcm.front() == 700 && pcm.back() == 700;
+	Studio::Stop();
+	return pcm.front() == 1700 && pcm[Studio::Block - 1] == 1700
+		&& pcm[Studio::Block] == 700;
 }
 #endif
